@@ -1,0 +1,88 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE: bkimminich/juice-shop:latest
+
+jobs:
+  sbom:
+    name: 1 - SBOM (Syft)
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker pull $IMAGE
+      - run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v $PWD:/work anchore/syft:latest $IMAGE -o cyclonedx-json=/work/sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+
+  secrets:
+    name: 2 - Secrets (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker pull $IMAGE
+      - run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --scanners secret --exit-code 1 $IMAGE
+
+  sca-trivy:
+    name: 3 - SCA (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker pull $IMAGE
+      - run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 $IMAGE
+
+  sca-grype:
+    name: 4 - SCA (Grype)
+    needs: sbom
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbom
+      - run: docker run --rm -v $PWD:/work anchore/grype:latest sbom:/work/sbom.cdx.json --only-fixed --fail-on critical
+
+  sast:
+    name: 5 - SAST (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - run: git clone --depth 1 https://github.com/juice-shop/juice-shop.git src
+      - run: docker run --rm -v $PWD/src:/src semgrep/semgrep semgrep scan --config p/owasp-top-ten --metrics=off --severity ERROR --error /src/routes /src/lib
+
+  dast-zap:
+    name: 6 - DAST (ZAP)
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker run -d --name juiceshop -p 3000:3000 $IMAGE
+      - run: timeout 120 bash -c 'until curl -sf http://localhost:3000 > /dev/null; do sleep 3; done'
+      - run: |
+          docker run --rm --user root --network host -v $PWD:/zap/wrk:rw ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://localhost:3000 -m 2 -j -r zap-baseline.html || [ $? -eq 2 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-report
+          path: zap-baseline.html
+
+  nuclei:
+    name: 7 - Expositions (Nuclei)
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker run -d --name juiceshop -p 3000:3000 $IMAGE
+      - run: timeout 120 bash -c 'until curl -sf http://localhost:3000 > /dev/null; do sleep 3; done'
+      - run: docker run --rm --network host -v $PWD:/work projectdiscovery/nuclei:latest -u http://localhost:3000 -tags tech,exposure,misconfig -severity high,critical -rl 50 -o /work/nuclei.txt
+      - run: if [ -s nuclei.txt ]; then cat nuclei.txt; exit 1; fi
+
+  quality-gate:
+    name: Quality Gate
+    needs: [sbom, secrets, sca-trivy, sca-grype, sast, dast-zap, nuclei]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
+            echo "PIPELINE BLOQUEE : au moins un quality gate a echoue."
+            exit 1
+          fi
+          echo "PIPELINE OK"
